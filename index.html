@@ -598,6 +598,7 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="./mgrs-core.js"></script>
+  <script src="./custom-maps.js"></script>
   <script>
     const STATE_KEY = "aeronav_haho_mission_v1";
     const NAV_KEY = "aeronav_haho_nav_v2";
@@ -691,9 +692,10 @@
     const MAP_KEY = "aeronav_haho_maptype_v2";
     const TILE_CACHE_NAME = "aeronavhaho-tiles-v1";
     let savedMapType = "sat";
+    let customMapList = CustomMaps.load();   // mappe importate dal Navigatore (file XML MOBAC)
     try {
       const m = localStorage.getItem(MAP_KEY);
-      if (m === "sat" || m === "topo") savedMapType = m;
+      if (m === "sat" || m === "topo" || CustomMaps.find(customMapList, m)) savedMapType = m;
     } catch (e) {}
 
     const map = L.map("map", { zoomControl: true }).setView([state.dipLat, state.dipLon], 12);
@@ -715,17 +717,58 @@
       attribution: 'ASTER GDEM &copy; NASA EOSDIS GIBS (Public Domain) | NOAA GFS'
     });
 
-    (savedMapType === "topo" ? baseTopo : baseSat).addTo(map);
-    L.control.layers(
-      { "Satellite (EOX Sentinel-2)": baseSat, "Rilievo (NASA GIBS)": baseTopo },
-      null,
-      { position: "topright" }
-    ).addTo(map);
+    // Mappe personalizzate: stesse del Navigatore, compaiono nel selettore livelli
+    const customLayers = {};   // id -> layer Leaflet
+    let layersCtrl = null;
+
+    function layerForType(type) {
+      if (type === "topo") return baseTopo;
+      const cm = CustomMaps.find(customMapList, type);
+      if (cm && customLayers[cm.id]) return customLayers[cm.id];
+      return baseSat;
+    }
+
+    function activeCustomMap() {
+      return CustomMaps.find(customMapList, savedMapType);
+    }
+
+    function rebuildLayersControl() {
+      if (layersCtrl) { layersCtrl.remove(); layersCtrl = null; }
+      [baseSat, baseTopo].concat(Object.keys(customLayers).map(k => customLayers[k])).forEach(l => {
+        if (map.hasLayer(l)) map.removeLayer(l);
+      });
+      Object.keys(customLayers).forEach(k => { delete customLayers[k]; });
+
+      customMapList = CustomMaps.load();
+      const baseLayers = { "Satellite (EOX Sentinel-2)": baseSat, "Rilievo (NASA GIBS)": baseTopo };
+      customMapList.forEach(cm => {
+        try {
+          customLayers[cm.id] = CustomMaps.buildLayer(cm);
+          baseLayers["★ " + cm.name] = customLayers[cm.id];
+        } catch (e) { /* mappa non valida: ignorata */ }
+      });
+      if (savedMapType.indexOf(CustomMaps.PREFIX) === 0 && !activeCustomMap()) savedMapType = "sat";
+      layerForType(savedMapType).addTo(map);
+      layersCtrl = L.control.layers(baseLayers, null, { position: "topright" }).addTo(map);
+      if (typeof updateCacheButtonLabel === "function") updateCacheButtonLabel();
+    }
+    rebuildLayersControl();
+
+    // Se importi o elimini mappe nel Navigatore (altra scheda), l'elenco si aggiorna da solo
+    window.addEventListener("storage", (e) => {
+      if (e.key === CustomMaps.KEY) rebuildLayersControl();
+    });
 
     map.on("baselayerchange", (e) => {
-      savedMapType = e.layer === baseTopo ? "topo" : "sat";
+      if (e.layer === baseTopo) savedMapType = "topo";
+      else if (e.layer === baseSat) savedMapType = "sat";
+      else {
+        const id = Object.keys(customLayers).find(k => customLayers[k] === e.layer);
+        savedMapType = id ? CustomMaps.PREFIX + id : "sat";
+      }
       try { localStorage.setItem(MAP_KEY, savedMapType); } catch (err) {}
       updateTileCacheStats();
+      updateCacheButtonLabel();
     });
 
     // Controllo su mappa per scaricare i tile dell'area inquadrata nella Cache Storage locale
@@ -766,9 +809,80 @@
       }
     }
 
+    const TILE_CAP = 600;
+
+    // Piano di download per una mappa personalizzata (solo livelli XYZ): dallo zoom attuale a +3,
+    // fermandosi prima di superare TILE_CAP tasselli. I livelli WMS non sono scaricabili in anticipo.
+    function customDownloadPlan(withUrls) {
+      const cm = activeCustomMap();
+      if (!cm) return null;
+      const xyz = CustomMaps.xyzLayers(cm);
+      if (!xyz.length) return { urls: [], zMin: 0, zMax: 0, reason: "wms" };
+      if (xyz.some(ly => /(^|\.)openstreetmap\.org\//i.test(ly.url.replace(/^https?:\/\//i, "")))) {
+        return { urls: [], zMin: 0, zMax: 0, reason: "osm" };
+      }
+      const lo = Math.min.apply(null, xyz.map(ly => ly.minZoom));
+      const hi = Math.max.apply(null, xyz.map(ly => ly.maxZoom));
+      const z0 = Math.min(Math.max(Math.round(map.getZoom()), lo), hi);
+      const bounds = map.getBounds().pad(0.2);
+      const urls = [];
+      let total = 0;
+      let zLast = z0 - 1;
+      for (let z = z0; z <= Math.min(hi, z0 + 3); z++) {
+        const n = Math.pow(2, z);
+        const xMin = Math.max(0, lonToTileX(bounds.getWest(), z));
+        const xMax = Math.min(n - 1, lonToTileX(bounds.getEast(), z));
+        const yMin = Math.max(0, latToTileY(bounds.getNorth(), z));
+        const yMax = Math.min(n - 1, latToTileY(bounds.getSouth(), z));
+        const levelCount = (xMax - xMin + 1) * (yMax - yMin + 1) *
+          xyz.filter(ly => z >= ly.minZoom && z <= ly.maxZoom).length;
+        if (z > z0 && total + levelCount > TILE_CAP) break;
+        total += levelCount;
+        zLast = z;
+        if (withUrls) {
+          for (let x = xMin; x <= xMax && urls.length < TILE_CAP; x++) {
+            for (let y = yMin; y <= yMax && urls.length < TILE_CAP; y++) {
+              CustomMaps.xyzTileUrls(cm, z, x, y).forEach(u => urls.push(u));
+            }
+          }
+        }
+        if (total >= TILE_CAP) break;
+      }
+      return { urls, zMin: z0, zMax: zLast };
+    }
+
+    function updateCacheButtonLabel() {
+      const btn = document.getElementById("btnCacheArea");
+      if (!btn) return;
+      const plan = savedMapType.indexOf(CustomMaps.PREFIX) === 0 ? customDownloadPlan(false) : null;
+      if (!plan) { btn.textContent = "SCARICA AREA (Z8–13)"; btn.disabled = false; return; }
+      if (plan.reason) {
+        btn.textContent = plan.reason === "osm" ? "DOWNLOAD NON CONSENTITO (OSM)" : "DOWNLOAD NON DISPONIBILE (WMS)";
+        btn.disabled = true;
+        return;
+      }
+      btn.textContent = "SCARICA AREA (Z" + plan.zMin + "–" + plan.zMax + ")";
+      btn.disabled = false;
+    }
+
+    function loadTileViaImage(u) {
+      // Il tassello viene richiesto come immagine: lo salva il service worker (CORS se possibile, altrimenti risposta opaca)
+      return new Promise((resolve) => {
+        const im = new Image();
+        im.onload = () => resolve(true);
+        im.onerror = () => resolve(false);
+        im.src = u;
+      });
+    }
+
     let downloadingTiles = false;
     async function downloadVisibleAreaTiles() {
       if (downloadingTiles || !("caches" in window)) return;
+      const isCustom = savedMapType.indexOf(CustomMaps.PREFIX) === 0;
+      if (isCustom && !(navigator.serviceWorker && navigator.serviceWorker.controller)) {
+        document.getElementById("tileCacheInfo").textContent = "Servizio offline non ancora attivo: ricarica la pagina e riprova.";
+        return;
+      }
       downloadingTiles = true;
       const btn = document.getElementById("btnCacheArea");
       const bar = document.getElementById("tileCacheBar");
@@ -778,25 +892,30 @@
       bar.style.display = "block";
       fill.style.width = "0%";
 
-      const isTopo = savedMapType === "topo";
-      const tpl = isTopo ? TOPO_URL : SAT_URL;
-      const maxNative = isTopo ? 12 : 13;
-      const bounds = map.getBounds().pad(0.2);
-      const urls = [];
+      let urls = [];
+      if (isCustom) {
+        const plan = customDownloadPlan(true);
+        urls = plan ? plan.urls : [];
+      } else {
+        const isTopo = savedMapType === "topo";
+        const tpl = isTopo ? TOPO_URL : SAT_URL;
+        const maxNative = isTopo ? 12 : 13;
+        const bounds = map.getBounds().pad(0.2);
 
-      for (let z = 8; z <= maxNative; z++) {
-        const xMin = Math.max(0, lonToTileX(bounds.getWest(), z));
-        const xMax = Math.min(Math.pow(2, z) - 1, lonToTileX(bounds.getEast(), z));
-        const yMin = Math.max(0, latToTileY(bounds.getNorth(), z));
-        const yMax = Math.min(Math.pow(2, z) - 1, latToTileY(bounds.getSouth(), z));
-        for (let x = xMin; x <= xMax; x++) {
-          for (let y = yMin; y <= yMax; y++) {
-            urls.push(tpl.replace("{z}", z).replace("{x}", x).replace("{y}", y));
+        for (let z = 8; z <= maxNative; z++) {
+          const xMin = Math.max(0, lonToTileX(bounds.getWest(), z));
+          const xMax = Math.min(Math.pow(2, z) - 1, lonToTileX(bounds.getEast(), z));
+          const yMin = Math.max(0, latToTileY(bounds.getNorth(), z));
+          const yMax = Math.min(Math.pow(2, z) - 1, latToTileY(bounds.getSouth(), z));
+          for (let x = xMin; x <= xMax; x++) {
+            for (let y = yMin; y <= yMax; y++) {
+              urls.push(tpl.replace("{z}", z).replace("{x}", x).replace("{y}", y));
+            }
           }
         }
       }
 
-      const capped = urls.slice(0, 600);
+      const capped = urls.slice(0, TILE_CAP);
       const cache = await caches.open(TILE_CACHE_NAME);
       let done = 0, ok = 0;
 
@@ -805,8 +924,12 @@
         const slice = capped.slice(i, i + BATCH);
         await Promise.all(slice.map(async (u) => {
           try {
-            const existing = await cache.match(u);
+            const existing = await cache.match(u, { ignoreVary: true });
             if (existing) { ok++; return; }
+            if (isCustom) {
+              if (await loadTileViaImage(u)) ok++;
+              return;
+            }
             const resp = await fetch(u, { mode: "cors" });
             if (resp.ok) {
               await cache.put(u, resp.clone());
@@ -828,8 +951,11 @@
       info.textContent += ` (+${ok} pronti offline)`;
     }
 
+    map.on("moveend", () => { if (!downloadingTiles) updateCacheButtonLabel(); });
+
     setTimeout(() => {
       updateTileCacheStats();
+      updateCacheButtonLabel();
       document.getElementById("btnCacheArea")?.addEventListener("click", downloadVisibleAreaTiles);
       document.getElementById("btnClearTiles")?.addEventListener("click", async () => {
         if (!("caches" in window)) return;
