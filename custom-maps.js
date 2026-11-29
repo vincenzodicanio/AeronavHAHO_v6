@@ -84,11 +84,13 @@
         .replace(/\{\$x\}/gi, "{x}")
         .replace(/\{\$y\}/gi, "{y}")
         .replace(/\{\$z\}/gi, "{z}")
+        .replace(/\{\$q\}/gi, "{q}")
         .replace(/\{\$serverpart\}/gi, "{s}");
       var unknown = url.match(/\{\$[^}]*\}/);
       if (unknown) throw new Error("segnaposto non supportato " + unknown[0]);
-      if (url.indexOf("{x}") < 0 || url.indexOf("{y}") < 0 || url.indexOf("{z}") < 0) {
-        throw new Error("l'URL deve contenere {$x}, {$y} e {$z}");
+      var hasXyz = url.indexOf("{x}") >= 0 && url.indexOf("{y}") >= 0 && url.indexOf("{z}") >= 0;
+      if (!hasXyz && url.indexOf("{q}") < 0) {
+        throw new Error("l'URL deve contenere {$x}, {$y} e {$z} (oppure {$q})");
       }
       if (url.indexOf("{s}") >= 0 && !serverParts.length) throw new Error("{$serverpart} senza <serverParts>");
       return {
@@ -165,6 +167,18 @@
     return text.replace(/^\uFEFF/, "");
   }
 
+  // Quadkey (Bing / Virtual Earth): {$q} nell'URL
+  function quadKey(x, y, z) {
+    var q = "";
+    for (var i = z; i > 0; i--) {
+      var digit = 0, mask = 1 << (i - 1);
+      if ((x & mask) !== 0) digit += 1;
+      if ((y & mask) !== 0) digit += 2;
+      q += digit;
+    }
+    return q;
+  }
+
   // ---------- Leaflet ----------
   function buildLayer(cm) {
     var parts = cm.layers.map(function (ly, i) {
@@ -186,6 +200,7 @@
       }
       return L.tileLayer(ly.url, Object.assign(common, {
         tms: !!ly.invertY,
+        q: function (d) { return quadKey(d.x, d.y, d.z); },   // usato solo se l'URL contiene {q}
         subdomains: (ly.serverParts && ly.serverParts.length) ? ly.serverParts : "abc"
       }));
     });
@@ -206,7 +221,8 @@
         .replace(/\{s\}/g, s)
         .replace(/\{x\}/g, x)
         .replace(/\{y\}/g, ty)
-        .replace(/\{z\}/g, z));
+        .replace(/\{z\}/g, z)
+        .replace(/\{q\}/g, quadKey(x, y, z)));
     });
     return urls;
   }
